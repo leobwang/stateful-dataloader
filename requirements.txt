@@ -1,0 +1,9 @@
+torch
+torchvision
+transformers
+datasets
+pillow
+tensorboard
+accelerate
+pyarrow  # Required for StatefulDataLoader checkpoint serialization
+tqdm

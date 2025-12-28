@@ -1,17 +1,117 @@
-# Modified from train.py with StatefulDataLoader
-# By Leo Wang @leobwang
+"""
+Multimodal SFT Training with StatefulDataLoader
+
+Modified from train.py to add checkpoint resumption support.
+Author: Leo Wang (@leobwang)
+
+=============================================================================
+CHANGES FROM train.py:
+=============================================================================
+
+1. IMPORTS & SETUP (Lines 1-25)
+   - Added: gc for memory cleanup
+   - Added: StatefulDataLoader import
+   - Added: PIL Image for image resizing
+   - Added: FIXED_IMAGE_SIZE constant (448x448)
+   - Added: MPS memory caching disabled via env var
+
+2. MEMORY MANAGEMENT (Lines 27-36)
+   - Added: clear_memory() function for aggressive cache cleanup
+   - Supports both CUDA and MPS devices
+
+3. DATASET CLASS (Lines 62-179)
+   - Added: Error handling wrapper in __getitem__
+   - Added: _get_fallback_sample() for graceful degradation
+   - Changed: Load PIL Images instead of passing paths
+   - Changed: Resize images to FIXED_IMAGE_SIZE for proper batching
+   - Added: Image existence validation with warnings
+
+4. COLLATE FUNCTION (Lines 182-231)
+   - Updated docstring explaining fixed-size batching
+   - (Original logic preserved - works now that images are same size)
+
+5. TRAINING CONFIG (Lines 234-248)
+   - Changed: batch_size from 2 to 4 (with proper batching)
+   - Changed: resume_from_checkpoint points to checkpoint dir
+   - Added: Comment explaining batch size choice
+
+6. DEVICE SELECTION (Line 263)
+   - Added: MPS device support for Apple Silicon
+
+7. MODEL SETUP (Lines 271-292)
+   - Added: gradient_checkpointing_enable() for memory savings
+
+8. DATALOADER (Lines 315-325)
+   - Changed: DataLoader → StatefulDataLoader
+   - Added: num_workers=8 for parallel loading
+   - Added: pin_memory=True for faster GPU transfer
+   - Added: prefetch_factor=2 for prefetching
+
+9. CHECKPOINT LOADING (Lines 400-404)
+   - Added: Load dataloader state from dataloader.parquet
+   - Added: Print dataloader state on resume
+
+10. TRAINING LOOP (Lines 413-436)
+    - Added: Try-except for image/token mismatch errors
+    - Changed: loss_value captured before deletion
+    - Added: clear_memory() calls after each step
+    - Changed: non_blocking=False for tensor transfer
+
+11. OPTIMIZER STEP (Lines 438-488)
+    - Added: clear_memory() after optimizer step
+    - Added: writer.flush() to prevent buffer growth
+    - Added: Save dataloader.parquet in checkpoint
+
+12. FINAL CHECKPOINT (Lines 500-501)
+    - Added: Print dataloader state when saving
+
+=============================================================================
+"""
+
+# ===========================================================================
+# CHANGE 1: Disable MPS memory caching to prevent OOM on Apple Silicon
+# Original: Not present
+# ===========================================================================
+import os
+os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "0.0"
+
 import torch
+import gc  # CHANGE 1: Added gc for memory cleanup (not in original)
 from torch.utils.data import Dataset, DataLoader
-from stateful_dataloader import StatefulDataLoader
+from stateful_dataloader import StatefulDataLoader  # CHANGE 1: Added StatefulDataLoader import
 from transformers import Qwen3VLForConditionalGeneration, AutoProcessor, AutoTokenizer
 from tqdm import tqdm
-import os
 from datasets import load_dataset
 import torch.nn as nn
 from torch.utils.tensorboard import SummaryWriter
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional
+from PIL import Image  # CHANGE 1: Added PIL for image resizing
+
+# ===========================================================================
+# CHANGE 1: Fixed image size to enable proper batching
+# Original: Images passed as paths with variable sizes
+# Problem: Variable image sizes caused token/feature count mismatch in batching
+# Solution: Resize all images to fixed dimensions
+# ===========================================================================
+FIXED_IMAGE_SIZE = (448, 448)  # Can increase to (896, 896) for higher quality
+
+
+# ===========================================================================
+# CHANGE 2: Memory cleanup function
+# Original: Only torch.cuda.empty_cache() in checkpoint saving
+# New: Aggressive memory cleanup supporting MPS and CUDA
+# ===========================================================================
+def clear_memory(device):
+    """Aggressively clear memory for MPS/CUDA devices."""
+    gc.collect()
+    if device.type == "mps":
+        torch.mps.synchronize()
+        torch.mps.empty_cache()
+    elif device.type == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
 
 
 @dataclass
@@ -47,18 +147,81 @@ class MultimodalSFTDataset(Dataset):
     def __len__(self):
         return len(self.data)
     
+    # =======================================================================
+    # CHANGE 3: Added error handling wrapper
+    # Original: Direct implementation in __getitem__
+    # New: Try-except wrapper with fallback sample on failure
+    # Reason: Some samples have corrupt/missing images that would crash training
+    # =======================================================================
     def __getitem__(self, idx):
+        try:
+            return self._get_item_impl(idx)
+        except Exception as e:
+            # Log the error and return a text-only fallback sample
+            print(f"Warning: Failed to process sample {idx}: {e}. Using fallback text-only sample.")
+            return self._get_fallback_sample()
+    
+    # =======================================================================
+    # CHANGE 3: Fallback sample for failed image processing
+    # Original: Not present
+    # New: Returns a minimal sample with all labels masked (zero loss contribution)
+    # =======================================================================
+    def _get_fallback_sample(self):
+        """Return a minimal text-only sample as fallback when processing fails."""
+        fallback_messages = [
+            {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+            {"role": "assistant", "content": "Hello!"}
+        ]
+        full_text = self.processor.apply_chat_template(
+            fallback_messages, tokenize=False, add_generation_prompt=False
+        )
+        inputs = self.processor(text=[full_text], images=None, return_tensors="pt", padding=True)
+        inputs = {k: v.squeeze(0) for k, v in inputs.items()}
+        labels = inputs['input_ids'].clone()
+        labels[:] = -100  # Mask everything so this sample contributes no loss
+        inputs['labels'] = labels
+        return inputs
+    
+    # =======================================================================
+    # CHANGE 3: Refactored implementation with image resizing
+    # Original: Passed image paths directly to processor
+    # New: Load images, resize to fixed size, pass PIL objects
+    # Reason: Fixed-size images enable proper batching without token mismatch
+    # =======================================================================
+    def _get_item_impl(self, idx):
         item = self.data[idx]
         # item['image'] could be a list of image paths or empty
         
         # Handle empty or missing images
+        images = None  # Will hold PIL Image objects (CHANGE: was image_paths)
         if item['image'] and len(item['image']) > 0:
-            image_paths = [os.path.join("./multimodal_sft/data/", img) for img in item['image']] # adjust base path as needed
-            content = [{"type": "image", "image": img_path} for img_path in image_paths]
-            content.append({"type": "text", "text": item['question']}) # only applies to visualwebinstruct dataset
+            # CHANGE: Path now relative to ./data/ instead of hardcoded path
+            image_paths = [os.path.join("./data/", img) for img in item['image']]
+            
+            # CHANGE 3: Load and resize images to fixed size for proper batching
+            # Original: Just passed paths, processor loaded variable-size images
+            loaded_images = []
+            for img_path in image_paths:
+                if os.path.exists(img_path):
+                    try:
+                        img = Image.open(img_path).convert("RGB")
+                        # Resize to fixed dimensions to ensure same grid size across batch
+                        img = img.resize(FIXED_IMAGE_SIZE, Image.Resampling.LANCZOS)
+                        loaded_images.append(img)
+                    except Exception as e:
+                        print(f"Warning: Failed to load image {img_path}: {e}")
+                else:
+                    print(f"Warning: Image not found: {img_path}")
+            
+            if loaded_images:
+                images = loaded_images
+                content = [{"type": "image", "image": img} for img in images]
+                content.append({"type": "text", "text": item['question']})
+            else:
+                # All images missing/failed, treat as text-only
+                content = [{"type": "text", "text": item['question']}]
         else:
             # Text-only sample (no images)
-            image_paths = None
             content = [{"type": "text", "text": item['question']}]
         
         # Create prompt-only messages (without assistant response) to find where to mask
@@ -83,14 +246,16 @@ class MultimodalSFTDataset(Dataset):
         )
         
         # Tokenize prompt to get prompt length
+        # CHANGE 3: Pass images (PIL objects) instead of image_paths
         prompt_inputs = self.processor(
-            text=[prompt_text], images=image_paths, return_tensors="pt", padding=False
+            text=[prompt_text], images=images, return_tensors="pt", padding=False
         )
         prompt_len = prompt_inputs['input_ids'].shape[1]
         
         # Tokenize full sequence
+        # CHANGE 3: Pass images (PIL objects) instead of image_paths
         inputs = self.processor(
-            text=[full_text], images=image_paths, return_tensors="pt", padding=True
+            text=[full_text], images=images, return_tensors="pt", padding=True
         )
         
         # Remove batch dimension
@@ -111,8 +276,17 @@ class MultimodalSFTDataset(Dataset):
         return inputs
 
 
+# ===========================================================================
+# CHANGE 4: Updated collate function docstring
+# Original: Basic docstring
+# New: Explains that fixed-size images enable proper batching
+# ===========================================================================
 def collate_fn(batch, pad_token_id=0):
-    """Custom collate function to handle variable length sequences and optional images"""
+    """Collate function that properly batches samples.
+    
+    Since all images are now resized to FIXED_IMAGE_SIZE, they produce identical
+    grid dimensions, allowing proper batching without token/feature mismatch.
+    """
     # Find max length in batch
     max_len = max([item['input_ids'].shape[0] for item in batch])
     
@@ -160,10 +334,16 @@ def collate_fn(batch, pad_token_id=0):
 
 
 def train():
+    # ===========================================================================
+    # CHANGE 5: Training configuration changes
+    # ===========================================================================
     # Hyperparameters
     model_name = "Qwen/Qwen3-VL-2B-Instruct"  # Using 2B as 4B may not be available
     num_epochs = 1
-    batch_size = 2
+    # CHANGE 5: batch_size 2 → 4
+    # Original: batch_size = 2 (couldn't batch images properly)
+    # New: batch_size = 4 (proper batching with fixed-size images uses more VRAM)
+    batch_size = 4
     gradient_accumulation_steps = 4
     max_seq_len = 4096  # Maximum sequence length for truncation
     save_dir = "./checkpoints"
@@ -172,7 +352,9 @@ def train():
     log_dir = "./logs"  # TensorBoard log directory
     dataset_name = "TIGER-Lab/VisualWebInstruct"
     subdataset = "visualwebinstruct"  # Set to None or remove if not needed
-    resume_from_checkpoint = None  # Set to checkpoint path to resume, e.g., "./checkpoints/checkpoint-step-1000"
+    # CHANGE 5: Added checkpoint path for resume testing
+    # Original: resume_from_checkpoint = None
+    resume_from_checkpoint = "./checkpoints/checkpoint-step-100"
     
     # Initialize OptimizerConfig
     optimizer_config = OptimizerConfig(
@@ -186,7 +368,11 @@ def train():
         min_lr=1e-7,  # Minimum learning rate
     )
     
-    # Device
+    # ===========================================================================
+    # CHANGE 6: Device selection with MPS support
+    # Original: device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # New: Added MPS device support for Apple Silicon
+    # ===========================================================================
     device = torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.mps.is_available() else "cpu")
     print(f"Using device: {device}")
     
@@ -217,6 +403,13 @@ def train():
     
     os.makedirs(save_dir, exist_ok=True)
     
+    # ===========================================================================
+    # CHANGE 7: Enable gradient checkpointing for memory savings
+    # Original: Not present
+    # New: Trades compute for memory, allowing larger batch sizes
+    # ===========================================================================
+    model.gradient_checkpointing_enable()
+    
     # Get pad token id for collate function
     pad_token_id = processor.tokenizer.pad_token_id
     if pad_token_id is None:
@@ -238,13 +431,23 @@ def train():
     from functools import partial
     collate_fn_with_pad = partial(collate_fn, pad_token_id=pad_token_id)
     
-    # @leobwang: using custom StatefulDataLoader
+    # ===========================================================================
+    # CHANGE 8: Replace DataLoader with StatefulDataLoader
+    # Original:
+    #   dataloader = DataLoader(
+    #       dataset, batch_size=batch_size, shuffle=True,
+    #       collate_fn=collate_fn_with_pad, num_workers=0
+    #   )
+    # New: StatefulDataLoader with parallel loading for better GPU utilization
+    # ===========================================================================
     dataloader = StatefulDataLoader(
         dataset, 
         batch_size=batch_size, 
         shuffle=True, 
         collate_fn=collate_fn_with_pad,
-        num_workers=0
+        num_workers=8,       # CHANGE 8: Enable parallel data loading (was 0)
+        pin_memory=True,     # CHANGE 8: Faster CPU→GPU transfer
+        prefetch_factor=2,   # CHANGE 8: Prefetch batches per worker
     )
     
     # Calculate total training steps and update optimizer config
@@ -320,11 +523,15 @@ def train():
             starting_epoch = training_state.get('epoch', 0)
             print(f"Resuming from epoch {starting_epoch}, global step {global_step}")
             
-        # @leobwang: load dataloader state
+        # ===================================================================
+        # CHANGE 9: Load dataloader state for exact position resume
+        # Original: Not present (dataloader restarted from beginning)
+        # New: Load sampler position and shuffle permutation
+        # ===================================================================
         dataloader_state_path = os.path.join(resume_from_checkpoint, "dataloader.parquet")
         if os.path.exists(dataloader_state_path):
             dataloader.load_ckpt(dataloader_state_path)
-            print(f"Resuming from dataloader state {dataloader.batch_sampler.sampler.index} / {dataloader.batch_sampler.sampler.length}")
+            print(f"Resuming from dataloader state {dataloader.state_str()}")
     
     # Training loop
     model.train()
@@ -334,14 +541,41 @@ def train():
         progress_bar = tqdm(dataloader, desc=f"Epoch {epoch+1}/{num_epochs}")
         
         for step, batch in enumerate(progress_bar):
-            # Move batch to device
-            batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-                        
-            outputs = model(**batch)
-            loss = outputs.loss / gradient_accumulation_steps
+            # ===========================================================================
+            # CHANGE 10: non_blocking=False for reliable tensor transfer
+            # Original: batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v ...}
+            # New: Explicit non_blocking=False for stability
+            # ===========================================================================
+            batch = {k: v.to(device, non_blocking=False) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+            
+            # ===========================================================================
+            # CHANGE 10: Try-except for image/token mismatch handling
+            # Original: outputs = model(**batch) with no error handling
+            # New: Catch and skip batches with token/feature mismatch
+            # ===========================================================================
+            try:
+                outputs = model(**batch)
+                loss = outputs.loss / gradient_accumulation_steps
+            except ValueError as e:
+                if "Image features and image tokens do not match" in str(e):
+                    print(f"Warning: Skipping batch at step {step} due to image/token mismatch: {e}")
+                    del batch
+                    clear_memory(device)
+                    continue
+                else:
+                    raise
             
             # Backward pass
             loss.backward()
+            
+            # ===========================================================================
+            # CHANGE 10: Capture loss value before deleting tensors
+            # Original: Used loss.item() after backward
+            # New: Save to loss_value first, then delete for memory cleanup
+            # ===========================================================================
+            loss_value = loss.item()
+            del outputs, loss, batch
+            clear_memory(device)  # CHANGE 10: Clear cache EVERY step
             
             # Update weights
             if (step + 1) % gradient_accumulation_steps == 0:
@@ -352,12 +586,16 @@ def train():
                 optimizer.zero_grad(set_to_none=True)  # set_to_none=True saves memory
                 global_step += 1
                 
-                current_loss = loss.item() * gradient_accumulation_steps
+                # CHANGE 11: Clear cache after optimizer step
+                clear_memory(device)
+                
+                current_loss = loss_value * gradient_accumulation_steps  # CHANGE 10: Use loss_value
                 current_lr = scheduler.get_last_lr()[0]
                 
                 # Log to TensorBoard
                 writer.add_scalar('train/loss', current_loss, global_step)
                 writer.add_scalar('train/learning_rate', current_lr, global_step)
+                writer.flush()  # CHANGE 11: Flush every step to prevent buffer growth
                 
                 # Log loss every log_steps
                 if global_step % log_steps == 0:
@@ -366,7 +604,8 @@ def train():
                 # Save checkpoint by steps
                 if global_step % save_steps == 0:
                     checkpoint_path = os.path.join(save_dir, f"checkpoint-step-{global_step}")
-                    print(f"Saving checkpoint to {checkpoint_path}")
+                    # CHANGE 11: Print dataloader state in checkpoint message
+                    print(f"Saving checkpoint to {checkpoint_path} | dataloader state: {dataloader.state_str()}")
                     
                     model.save_pretrained(checkpoint_path)
                     processor.save_pretrained(checkpoint_path)
@@ -383,16 +622,20 @@ def train():
                         'epoch': epoch,
                     }, os.path.join(checkpoint_path, "training_state.pt"))
                     
-                    # @leobwang: save dataloader state
+                    # =========================================================
+                    # CHANGE 11: Save dataloader state for resume
+                    # Original: Not present
+                    # New: Save sampler position and shuffle permutation
+                    # =========================================================
                     dataloader.save_ckpt(os.path.join(checkpoint_path, "dataloader.parquet"))
                     
                     print(f"Checkpoint saved successfully")
                     
                     # Clear cache after saving
-                    torch.cuda.empty_cache() if device.type == "cuda" else torch.mps.empty_cache() if device.type == "mps" else None
+                    clear_memory(device)  # CHANGE 11: Use clear_memory instead of just empty_cache
             
-            epoch_loss += loss.item() * gradient_accumulation_steps
-            progress_bar.set_postfix({'loss': f'{loss.item() * gradient_accumulation_steps:.4f}', 'step': global_step})
+            epoch_loss += loss_value * gradient_accumulation_steps  # CHANGE 10: Use loss_value
+            progress_bar.set_postfix({'loss': f'{loss_value * gradient_accumulation_steps:.4f}', 'step': global_step})
         
         avg_loss = epoch_loss / len(dataloader)
         print(f"Epoch {epoch+1} - Average Loss: {avg_loss:.4f}")
@@ -402,7 +645,8 @@ def train():
     
     # Save final checkpoint
     checkpoint_path = os.path.join(save_dir, f"checkpoint-final-step-{global_step}")
-    print(f"Saving final checkpoint to {checkpoint_path}")
+    # CHANGE 12: Print dataloader state in final checkpoint message
+    print(f"Saving final checkpoint to {checkpoint_path} | dataloader state: {dataloader.state_str()}")
     
     model.save_pretrained(checkpoint_path)
     processor.save_pretrained(checkpoint_path)
